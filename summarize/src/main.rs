@@ -1,8 +1,10 @@
 #[macro_use]
 extern crate prettytable;
 
-use analyzeme::AnalysisResults;
-use analyzeme::ProfilingData;
+use analyzeme::{AnalysisResults, ArtifactSize, ProfilingData, QueryData};
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
@@ -10,6 +12,7 @@ use std::{path::PathBuf, time::Duration};
 
 use clap::Parser;
 use prettytable::{Cell, Row, Table};
+use rustc_hash::FxHashMap;
 use serde::Serialize;
 
 mod aggregate;
@@ -34,7 +37,8 @@ struct DiffOpt {
 
 #[derive(Parser, Debug)]
 struct SummarizeOpt {
-    file_prefix: PathBuf,
+    #[arg(num_args = 1..)]
+    file_prefix: Vec<PathBuf>,
 
     /// Writes the analysis to a json file next to <file_prefix> instead of stdout
     #[arg(long = "json")]
@@ -179,13 +183,49 @@ fn diff(opt: DiffOpt) -> Result<(), Box<dyn Error + Send + Sync>> {
 }
 
 fn summarize(opt: SummarizeOpt) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let data = ProfilingData::new(&opt.file_prefix)?;
+    let mut query_data = FxHashMap::default();
+    let mut artifact_sizes = BTreeMap::default();
+    let mut total_time = Duration::default();
 
-    let mut results = data.perform_analysis();
+    for file_prefix in opt.file_prefix.iter() {
+        let data = ProfilingData::new(file_prefix)?;
+        let result = data.perform_analysis();
+        
+        for data in result.query_data {
+            let e = query_data
+                .entry(data.label)
+                .or_insert_with_key(|key| QueryData::new(key.clone()));
+            e.time += data.time;
+            e.self_time += data.self_time;
+            e.number_of_cache_misses += data.number_of_cache_misses;
+            e.number_of_cache_hits += data.number_of_cache_hits;
+            e.invocation_count += data.invocation_count;
+            e.blocked_time += data.blocked_time;
+            e.incremental_load_time += data.incremental_load_time;
+            e.incremental_hashing_time += data.incremental_hashing_time;
+        }
+        for size in result.artifact_sizes {
+            artifact_sizes
+                .entry(size.label)
+                .or_insert_with_key(|key| ArtifactSize::new(key.clone()))
+                .value += size.value;
+        }
+        total_time += result.total_time;
+    }
+
+    let mut results = AnalysisResults {
+        query_data: query_data.into_values().collect(),
+        artifact_sizes: artifact_sizes.into_values().collect(),
+        total_time,
+    };
 
     //just output the results into a json file
     if opt.json {
-        write_results_json(&opt.file_prefix, &results)?;
+        let file = match &opt.file_prefix[..] {
+            [item] => item,
+            _ => &("results".into()), // use literal on multiple paths
+        };
+        write_results_json(file, &results)?;
         return Ok(());
     }
 
